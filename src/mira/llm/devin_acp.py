@@ -20,6 +20,9 @@ from mira.exceptions import LLMError
 from mira.llm.tool_schemas import SUBMIT_REVIEW_TOOL, SUBMIT_WALKTHROUGH_TOOL
 
 _LIMIT = 4 * 1024 * 1024
+# Each token can arrive in its own JSON-RPC envelope. Bound total traffic
+# independently from the frame size and the answer retained in memory.
+_WIRE_LIMIT = 32 * 1024 * 1024
 # Mira may create separate providers for review, critique and indexing.
 _pools: WeakKeyDictionary[
     asyncio.AbstractEventLoop, WeakValueDictionary[int, asyncio.Semaphore]
@@ -38,7 +41,8 @@ class _Session:
         self.session_id = ""
         self.chunks: list[str] = []
         self.sequence = 0
-        self.remaining = _LIMIT
+        self.wire_remaining = _WIRE_LIMIT
+        self.answer_remaining = _LIMIT
 
     def send(self, **fields: object) -> None:
         self.writer.write(json.dumps({"jsonrpc": "2.0", **fields}).encode() + b"\n")
@@ -53,9 +57,9 @@ class _Session:
             line = await self.reader.readline()
             if not line:
                 raise _error("unexpected EOF")
-            self.remaining -= len(line)
-            if self.remaining < 0:
-                raise _error("response too large")
+            self.wire_remaining -= len(line)
+            if self.wire_remaining < 0:
+                raise _error("stream too large")
             msg = json.loads(line)
             if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
                 raise _error("invalid frame")
@@ -86,7 +90,12 @@ class _Session:
             content = update["content"]
             if content["type"] != "text" or not isinstance(content["text"], str):
                 raise _error("expected text")
-            self.chunks.append(content["text"])
+            text = content["text"]
+            self.answer_remaining -= len(text.encode("utf-8"))
+            if self.answer_remaining < 0:
+                raise _error("response too large")
+            if text:
+                self.chunks.append(text)
 
     async def run(self, prompt: str, cwd: str, model: str) -> str:
         init = await self.call("initialize", protocolVersion=1, clientCapabilities={})
