@@ -46,8 +46,10 @@ class _Session:
     async def call(self, method: str, **params: object) -> dict:
         self.sequence += 1
         self.send(id=self.sequence, method=method, params=params)
+        await self.writer.drain()
+        # A peer may exit after flushing the final frames. Read buffered updates
+        # through the matching result even if stdin has already closed.
         while True:
-            await self.writer.drain()
             line = await self.reader.readline()
             if not line:
                 raise _error("unexpected EOF")
@@ -63,6 +65,7 @@ class _Session:
                         self.send(id=msg["id"], result={"outcome": {"outcome": "cancelled"}})
                     else:
                         self.send(id=msg["id"], error={"code": -32601, "message": "Unsupported"})
+                    await self.writer.drain()
                 elif msg["method"] == "session/update" and method == "session/prompt":
                     self.update(msg["params"])
                 continue
