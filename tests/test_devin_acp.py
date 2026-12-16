@@ -48,6 +48,9 @@ def chunk(kind,s):
     send(method="session/update",params={"sessionId":sid if mode!="foreign" else "other",
          "update":{"sessionUpdate":kind,"content":{"type":"text","text":s}}})
 chunk("agent_thought_chunk","hidden")
+if mode in ("verbose","oversize"):
+    kind = "agent_thought_chunk" if mode=="verbose" else "agent_message_chunk"
+    for _ in range(17): chunk(kind,"x"*262144)
 if mode=="tool": chunk("tool_call","")
 value=json.dumps({"comments":[],"summary":sid})
 value={"invalid":"{","schema":"{}","plain":"hello"}.get(mode,value)
@@ -106,6 +109,16 @@ async def test_review_loop_and_isolation(peer):
     assert llm.usage["total_tokens"] > 0
     assert len(peer) == 2
     assert await provider("plain").complete([], json_mode=False) == "hello"
+
+
+@pytest.mark.asyncio
+async def test_stream_and_retained_answer_have_separate_limits(peer, monkeypatch):
+    assert "hidden" not in await provider("verbose").review([])
+    with pytest.raises(LLMError, match="response too large"):
+        await provider("oversize").review([])
+    monkeypatch.setattr("mira.llm.devin_acp._WIRE_LIMIT", 1024 * 1024)
+    with pytest.raises(LLMError, match="stream too large"):
+        await provider("verbose").review([])
 
 
 @pytest.mark.asyncio
