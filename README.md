@@ -153,6 +153,12 @@ Mira pins the diff, supporting source reads, and convention documents such as
 are excluded. The command uses CLI configuration without dashboard overrides
 or a Git hosting token. Use `--output json` for machine-readable findings.
 
+### Devin ACP
+
+Use [Devin ACP](deploy/devin-acp/README.md) for static reviews and indexing
+through a tool-free Devin CLI session. The deployment guide includes isolated
+systemd workers, model routing and an opt-in smoke test.
+
 ### Codex CLI
 
 If you already use OpenAI Codex locally, Mira can run reviews through the

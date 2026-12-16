@@ -11,6 +11,11 @@ def create_llm(config: LLMConfig) -> LLMProviderProtocol:
 
     Returns an instance satisfying LLMProviderProtocol.
     """
+    if config.provider == "devin-acp":
+        from mira.llm.devin_acp import DevinACPProvider
+
+        return DevinACPProvider(config)
+
     if config.provider == "bedrock":
         from mira.llm.bedrock import BedrockProvider
 
