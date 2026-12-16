@@ -1,0 +1,36 @@
+[Unit]
+Description=Mira isolated ACP worker
+[Service]
+DynamicUser=yes
+User=macp-%i
+UMask=0077
+RootDirectory=/opt/mira/rootfs
+MountAPIVFS=yes
+TemporaryFileSystem=/tmp:mode=1777,size=192M
+TemporaryFileSystem=/workspace:mode=1777,size=32M
+WorkingDirectory=/workspace
+RuntimeDirectory=mira-worker-%i
+RuntimeDirectoryMode=0700
+Environment=HOME=/run/mira-worker-%i XDG_DATA_HOME=/run/mira-worker-%i PATH=/usr/bin
+LoadCredential=credentials.toml:/etc/mira/credentials.toml
+ExecStartPre=/usr/bin/cp -R %d /run/mira-worker-%i/devin
+ExecStartPre=/usr/bin/chmod -R u+rwX /run/mira-worker-%i/devin
+BindReadOnlyPaths=/etc/mira/hosts:/etc/hosts
+StandardInput=socket
+StandardOutput=socket
+StandardError=null
+ExecStart=/usr/bin/devin acp --agent-type summarizer --process-model in-process
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+CPUQuota=100%
+MemoryMax=768M
+TasksMax=96
+RuntimeMaxSec=300

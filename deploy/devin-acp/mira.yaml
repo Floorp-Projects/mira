@@ -1,0 +1,9 @@
+llm:
+  provider: devin-acp
+  model: devin-default
+  devin_socket: /run/mira-acp.sock
+  devin_timeout_seconds: 270
+  devin_concurrency: 2
+review:
+  agentic_tools: false
+  security_agentic: false

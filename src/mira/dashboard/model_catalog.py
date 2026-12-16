@@ -31,6 +31,8 @@ _locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
 def active_backend(config: LLMConfig) -> str:
     """Return the model-catalog backend for the deployment."""
+    if config.provider == "devin-acp":
+        return config.provider
     if config.provider == "bedrock":
         return "bedrock"
     if config.provider in {"codex-cli", "codex_cli", "codex"}:
@@ -101,7 +103,7 @@ async def fetch_catalog(config: LLMConfig) -> list[dict] | None:
     backend = active_backend(config)
     if backend == "bedrock":
         cache_key = f"bedrock:{config.region}:{config.aws_profile or ''}"
-    elif backend == "codex-cli":
+    elif backend in {"codex-cli", "devin-acp"}:
         return None
     else:
         cache_key = config.base_url
@@ -146,13 +148,10 @@ def build_options(backend: str, dynamic: list[dict] | None, purpose: str) -> lis
         return options
 
     options = []
+    special = {"bedrock", "codex-cli", "devin-acp"}
     for model_id, info in registry.all_models().items():
         provider = info.get("provider")
-        if backend == "bedrock" and provider != "bedrock":
-            continue
-        if backend == "codex-cli" and provider != "codex-cli":
-            continue
-        if backend not in {"bedrock", "codex-cli"} and provider in {"bedrock", "codex-cli"}:
+        if (backend in special or provider in special) and backend != provider:
             continue
         if purpose not in (info.get("purposes") or []):
             continue

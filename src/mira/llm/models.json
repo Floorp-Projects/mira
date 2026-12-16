@@ -188,6 +188,13 @@
     "purposes": ["indexing", "review"],
     "recommended_for": []
   },
+  "devin-default": {
+    "label": "Devin ACP default",
+    "provider": "devin-acp",
+    "supports_json_mode": false,
+    "purposes": ["indexing", "review"],
+    "recommended_for": []
+  },
   "codex-default": {
     "label": "Codex CLI default",
     "provider": "codex-cli",

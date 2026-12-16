@@ -1,0 +1,29 @@
+[Unit]
+Description=Mira local review service (no platform credentials)
+Requires=mira-acp.socket
+After=mira-acp.socket
+
+[Service]
+User=mira
+WorkingDirectory=/var/lib/mira
+StateDirectory=mira
+StateDirectoryMode=0700
+Environment=HOME=/var/lib/mira
+ExecStart=/opt/mira/current/.venv/bin/python -m uvicorn --app-dir /opt/mira/current/deploy/devin-acp local:app --host 127.0.0.1 --port 18746 --no-access-log
+Restart=on-failure
+RestartSec=5
+UMask=0077
+CPUQuota=100%
+MemoryMax=768M
+TasksMax=96
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

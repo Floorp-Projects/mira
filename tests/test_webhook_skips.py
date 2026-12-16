@@ -161,6 +161,21 @@ def test_failed_write_preserves_response(client, db):
     assert response.status_code == 200 and response.json() == {"status": "ignored"}
 
 
+def test_review_other_bot_pull_request_but_ignore_self(client):
+    bot = {"login": "steward[bot]", "type": "Bot"}
+    payload = {
+        "action": "opened",
+        "repository": {"full_name": "org/app"},
+        "pull_request": {"number": 7, "user": bot},
+        "sender": bot,
+    }
+    with patch("mira.platforms.github.webhook.handle_pull_request", new=AsyncMock()) as handler:
+        assert _post(client, "github", "pull_request", payload).json() == {"status": "processing"}
+        payload["sender"] = {"login": "mira[bot]", "type": "Bot"}
+        assert _post(client, "github", "pull_request", payload).json() == {"status": "ignored"}
+    handler.assert_awaited_once()
+
+
 def test_processing_does_not_imply_a_skip(client, db):
     payload = {
         "action": "opened",

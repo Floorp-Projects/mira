@@ -105,6 +105,10 @@ LLM_ERROR_MESSAGES: dict[str, ErrorMessage] = {
         safe="Bedrock model returned neither tool call nor content",
     ),
     # Codex CLI provider errors
+    "devin_acp": ErrorMessage(
+        full="Devin ACP: {reason}",
+        safe="Devin ACP request failed",
+    ),
     "codex_auth_file_missing": ErrorMessage(
         full="Codex auth file not found: {path}",
         safe="Codex auth file not found",

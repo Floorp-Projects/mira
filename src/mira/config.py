@@ -10,7 +10,7 @@ from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 
 import yaml
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from mira.exceptions import ConfigError
 
@@ -42,6 +42,13 @@ def _is_local_host(host: str) -> bool:
 
 
 class LLMConfig(BaseModel):
+    @model_validator(mode="before")
+    @classmethod
+    def _provider_defaults(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("provider") == "devin-acp" and "model" not in data:
+            return {**data, "model": "devin-default"}
+        return data
+
     model: str = "anthropic/claude-sonnet-4-6"
     fallback_model: str | None = None
     # Optional per-purpose overrides. Fall back to `model` if not set.
@@ -95,6 +102,12 @@ class LLMConfig(BaseModel):
     # profile supports them (OpenRouter) and the model is anthropic/*.
     prompt_caching: bool = True
     include_author_metadata: bool = True
+    # Devin ACP uses one process or Unix socket connection per request.
+    devin_command: str = "devin"
+    devin_socket: str | None = None
+    devin_timeout_seconds: int = Field(default=300, gt=0)
+    devin_concurrency: int = Field(default=2, ge=1, le=32)
+
     # Codex CLI provider settings. Auth is handled by Codex itself through
     # CODEX_HOME/auth.json from `codex login`; Mira does not need an OpenAI API key.
     codex_command: str = "codex"
@@ -465,6 +478,10 @@ _DEPLOYMENT_ONLY_LLM_KEYS = frozenset(
     {
         "provider",
         "include_author_metadata",
+        "devin_command",
+        "devin_socket",
+        "devin_timeout_seconds",
+        "devin_concurrency",
         "codex_command",
         "codex_home",
         "codex_sandbox",
@@ -473,9 +490,14 @@ _DEPLOYMENT_ONLY_LLM_KEYS = frozenset(
 )
 
 
-def _strip_deployment_only_settings(overlay: dict[str, Any]) -> dict[str, Any]:
+def _strip_deployment_only_settings(
+    overlay: dict[str, Any], *, lock_llm: bool = False
+) -> dict[str, Any]:
     """Remove deployment-only settings from an untrusted per-repo overlay."""
     cleaned = dict(overlay)
+    if lock_llm:
+        # The model is also a CLI argument. Keep all ACP settings operator-owned.
+        cleaned.pop("llm", None)
     llm = cleaned.get("llm")
     if isinstance(llm, dict):
         cleaned_llm = dict(llm)
@@ -554,20 +576,22 @@ def load_config(
         except Exception as _db_exc:  # noqa: BLE001
             logger.debug("load_config: skipping DB overrides (%s)", _db_exc)
 
+    llm = data.get("llm")
+    lock_llm = isinstance(llm, dict) and llm.get("provider") == "devin-acp"
     if config_path is not None:
         path = Path(config_path)
         if not path.is_file():
             raise ConfigError(f"Config file not found: {path}")
         overlay = _load_yaml(path)
         if not trust_execution_settings:
-            overlay = _strip_deployment_only_settings(overlay)
+            overlay = _strip_deployment_only_settings(overlay, lock_llm=lock_llm)
         data = _deep_merge(data, overlay)
     else:
         found = find_config_file()
         if found:
             overlay = _load_yaml(found)
             if not trust_execution_settings:
-                overlay = _strip_deployment_only_settings(overlay)
+                overlay = _strip_deployment_only_settings(overlay, lock_llm=lock_llm)
             data = _deep_merge(data, overlay)
 
     if overrides:

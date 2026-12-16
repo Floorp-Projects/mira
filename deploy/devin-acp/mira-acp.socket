@@ -1,0 +1,10 @@
+[Unit]
+Description=Mira local ACP socket
+[Socket]
+ListenStream=/run/mira-acp.sock
+SocketUser=mira
+SocketMode=0600
+Accept=yes
+MaxConnections=2
+[Install]
+WantedBy=sockets.target
