@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import signal
 import sys
@@ -19,6 +20,7 @@ from mira.config import LLMConfig
 from mira.exceptions import LLMError
 from mira.llm.tool_schemas import SUBMIT_REVIEW_TOOL, SUBMIT_WALKTHROUGH_TOOL
 
+_LOG = logging.getLogger(__name__)
 _LIMIT = 4 * 1024 * 1024
 # Each token can arrive in its own JSON-RPC envelope. Bound total traffic
 # independently from the frame size and the answer retained in memory.
@@ -41,6 +43,7 @@ class _Session:
         self.session_id = ""
         self.chunks: list[str] = []
         self.sequence = 0
+        self.phase = "connected"
         self.wire_remaining = _WIRE_LIMIT
         self.answer_remaining = _LIMIT
 
@@ -48,6 +51,7 @@ class _Session:
         self.writer.write(json.dumps({"jsonrpc": "2.0", **fields}).encode() + b"\n")
 
     async def call(self, method: str, **params: object) -> dict:
+        self.phase = method  # local RPC names only
         self.sequence += 1
         self.send(id=self.sequence, method=method, params=params)
         await self.writer.drain()
@@ -213,10 +217,11 @@ class DevinACPProvider:
             model = ""
         pools = _pools.setdefault(asyncio.get_running_loop(), WeakValueDictionary())
         limit = cfg.devin_concurrency
+        session = None
         try:
             async with (
                 pools.setdefault(limit, asyncio.Semaphore(limit)),
-                asyncio.timeout(cfg.devin_timeout_seconds),
+                asyncio.timeout(cfg.devin_timeout_seconds) as deadline,
                 _connect(cfg, model) as (session, cwd),
             ):
                 try:
@@ -230,6 +235,12 @@ class DevinACPProvider:
                             )
                     raise
         except TimeoutError:
+            _LOG.warning(
+                "ACP timeout phase=%s limit_seconds=%s deadline_expired=%s",
+                session.phase if session is not None else "connect",
+                cfg.devin_timeout_seconds,
+                deadline.expired(),
+            )
             raise _error("timeout") from None
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
             raise _error("transport or protocol failure") from None
@@ -255,7 +266,22 @@ class DevinACPProvider:
             try:
                 data = json.loads(raw)
                 json.dumps(data, allow_nan=False)
-                if not isinstance(data, dict) or not Draft202012Validator(schema).is_valid(data):
+                # Validation messages and paths can contain peer-controlled data.
+                error = next(Draft202012Validator(schema).iter_errors(data), None)
+                if not isinstance(data, dict) or error is not None:
+                    rule = error.validator if error else "type"
+                    if rule not in {
+                        "type",
+                        "required",
+                        "enum",
+                        "minLength",
+                        "maxLength",
+                        "additionalProperties",
+                        "minItems",
+                        "maxItems",
+                    }:
+                        rule = "other"
+                    _LOG.warning("ACP schema mismatch rule=%s", rule)
                     raise _error("schema mismatch")
             except (ValueError, RecursionError):
                 raise _error("invalid JSON") from None

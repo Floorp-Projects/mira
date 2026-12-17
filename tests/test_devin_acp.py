@@ -133,9 +133,10 @@ async def test_fail_closed(peer, mode):
 
 
 @pytest.mark.asyncio
-async def test_timeout_and_cancel(peer):
+async def test_timeout_and_cancel(peer, caplog):
     with pytest.raises(LLMError, match="timeout"):
         await provider("hang", 1).complete([])
+    assert "phase=session/prompt limit_seconds=1 deadline_expired=True" in caplog.text
     previous = len(peer)
     task = asyncio.create_task(provider("hang", 30).complete([]))
     async with asyncio.timeout(20):
@@ -203,3 +204,16 @@ async def test_catalog_and_routing():
     ]
     for purpose, model in (("indexing", "small"), ("review", "large"), ("security", "large")):
         assert llm_config_for(purpose, cfg, use_dashboard=False).model == model
+
+
+@pytest.mark.asyncio
+async def test_schema_diagnostics_never_include_values_or_paths(monkeypatch, caplog):
+    from unittest.mock import AsyncMock
+
+    llm = provider()
+    monkeypatch.setattr(llm, "_run", AsyncMock(return_value='{"sensitive":"hidden"}'))
+    schema = {"type": "object", "properties": {"sensitive": {"type": "number"}}}
+    with pytest.raises(LLMError, match="schema mismatch"):
+        await llm._complete([], schema)
+    assert "ACP schema mismatch rule=type" in caplog.text
+    assert "sensitive" not in caplog.text and "hidden" not in caplog.text
