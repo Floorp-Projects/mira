@@ -133,9 +133,10 @@ async def test_fail_closed(peer, mode):
 
 
 @pytest.mark.asyncio
-async def test_timeout_and_cancel(peer):
+async def test_timeout_and_cancel(peer, caplog):
     with pytest.raises(LLMError, match="timeout"):
         await provider("hang", 1).complete([])
+    assert "phase=session/prompt limit_seconds=1 deadline_expired=True" in caplog.text
     previous = len(peer)
     task = asyncio.create_task(provider("hang", 30).complete([]))
     async with asyncio.timeout(20):
@@ -203,3 +204,151 @@ async def test_catalog_and_routing():
     ]
     for purpose, model in (("indexing", "small"), ("review", "large"), ("security", "large")):
         assert llm_config_for(purpose, cfg, use_dashboard=False).model == model
+
+
+@pytest.mark.asyncio
+async def test_schema_diagnostics_never_include_values_or_paths(monkeypatch, caplog):
+    from unittest.mock import AsyncMock
+
+    llm = provider()
+    monkeypatch.setattr(llm, "_run", AsyncMock(return_value='{"sensitive":"hidden"}'))
+    schema = {"type": "object", "properties": {"sensitive": {"type": "number"}}}
+    with pytest.raises(LLMError, match="schema mismatch"):
+        await llm._complete([], schema)
+    assert "ACP schema mismatch rule=type" in caplog.text
+    assert "sensitive" not in caplog.text and "hidden" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool,field,limit,target",
+    [
+        ("qa_inspect", "report", 1800, 600),
+        ("qa_review", "report", 700, 105),
+        ("qa_design", "impact", 400, 120),
+        ("qa_design", "rationale", 500, 200),
+        ("qa_design", "line", 512, None),
+    ],
+)
+async def test_qa_budget_is_guidance_only(tool, field, limit, target, monkeypatch, caplog):
+    llm = provider()
+    leaf = {"type": "string", "minLength": 2, "maxLength": limit}
+
+    def wrap(value, spec=False):
+        if field == "report":
+            return {"report": value}
+        if field == "impact":
+            axis = {"private-axis": value}
+            return {"impact": {"properties": axis} if spec else axis}
+        item = {field: value}
+        return {"cases": {"items": {"properties": item}} if spec else [item]}
+
+    schema = {"properties": wrap(leaf, True)}
+    tools = [{"function": {"name": tool, "parameters": schema}}]
+    prompts = []
+
+    async def run(prompt):
+        prompts.append(prompt)
+        return raw
+
+    monkeypatch.setattr(llm, "_run", run)
+    value = "private-value".ljust(limit, "🌟")
+    raw = json.dumps(wrap(value))
+    assert await llm.complete_with_tools([], tools) == raw
+    guide = prompts[0].split(json.dumps(schema))[-1]
+    assert f"2-{limit} characters" in guide
+    assert (f"at most {target}" if target else "never abbreviate") in guide
+    raw = json.dumps(wrap(value + "!"))
+    with pytest.raises(LLMError, match="schema mismatch"):
+        await llm.complete_with_tools([], tools)
+    assert len(prompts) == 2
+    assert f"tool={tool} field={field} length={limit + 1} limit={limit}" in caplog.text
+    assert "private-" not in caplog.text
+    tools[0]["function"]["name"] = "other"
+    with pytest.raises(LLMError):
+        await llm.complete_with_tools([], tools)
+    assert prompts[-1].endswith(json.dumps(schema))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "field,rule,value,expected",
+    [
+        ("id", {"pattern": "^[a-z]+$"}, "PRIVATE", "rule=pattern tool=qa_design field=id"),
+        (
+            "targets",
+            {"uniqueItems": True},
+            ["private", "private"],
+            "rule=uniqueItems tool=qa_design field=targets",
+        ),
+        (
+            "steps",
+            {"oneOf": [{"type": "string"}]},
+            [{"private": 1}],
+            "rule=oneOf tool=qa_design field=steps shape=array",
+        ),
+        (
+            "steps",
+            {"oneOf": [{"type": "string"}]},
+            {"private": 1},
+            "rule=oneOf tool=qa_design field=steps shape=object",
+        ),
+        ("private", {"type": "number"}, "private", "rule=type tool=qa_design field=other"),
+    ],
+)
+async def test_design_diagnostics_are_bounded(field, rule, value, expected, monkeypatch, caplog):
+    from unittest.mock import AsyncMock
+
+    llm = provider()
+    schema = {"properties": {"cases": {"items": {"properties": {field: rule}}}}}
+    run = AsyncMock(return_value=json.dumps({"cases": [{field: value}]}))
+    monkeypatch.setattr(llm, "_run", run)
+    with pytest.raises(LLMError, match="schema mismatch"):
+        await llm._complete([], schema, "qa_design")
+    assert expected in caplog.text
+    assert "private" not in caplog.text.lower()
+    run.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_nested_inspection_budget_is_guidance_only(monkeypatch, caplog):
+    from unittest.mock import AsyncMock
+
+    llm = provider()
+    leaf = {"type": "string", "minLength": 8, "maxLength": 500}
+    schema = {"properties": {"report": {"type": "object", "properties": {"effect": leaf}}}}
+    run = AsyncMock(return_value=json.dumps({"report": {"effect": "private" * 72}}))
+    monkeypatch.setattr(llm, "_run", run)
+    with pytest.raises(LLMError, match="schema mismatch"):
+        await llm._complete([], schema, "qa_inspect")
+    assert "report.effect: 8-500 characters" in run.await_args.args[0]
+    assert "field=report.effect length=504 limit=500" in caplog.text
+    assert "private" not in caplog.text
+    run.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_design_shape_hint_follows_schema(monkeypatch):
+    llm = provider()
+    steps = {
+        "oneOf": [
+            {"type": "array"},
+            {"type": "object", "properties": {"terminal": {"type": "object"}}},
+        ]
+    }
+    case = {"steps": steps, "rationale": {"minLength": 1, "maxLength": 500}}
+    schema = {"properties": {"cases": {"items": {"properties": case}}}}
+    prompts = []
+    raw = json.dumps({"cases": [{"steps": {"prefix": [], "terminal": {}}, "rationale": "test"}]})
+
+    async def run(prompt):
+        prompts.append(prompt)
+        return raw
+
+    monkeypatch.setattr(llm, "_run", run)
+    assert await llm._complete([], schema, "qa_design") == raw
+    assert "prefix array" in prompts[-1].split(json.dumps(schema))[-1]
+    case["steps"] = {"type": "array"}
+    raw = json.dumps({"cases": [{"steps": [], "rationale": "test"}]})
+    assert await llm._complete([], schema, "qa_design") == raw
+    assert "prefix array" not in prompts[-1]
