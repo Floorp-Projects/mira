@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from weakref import WeakKeyDictionary, WeakValueDictionary
 
-from jsonschema import Draft202012Validator
+from jsonschema import Draft202012Validator, ValidationError
 
 from mira.config import LLMConfig
 from mira.exceptions import LLMError
@@ -264,6 +264,50 @@ def _qa_field(path: list) -> str:
     return "other"
 
 
+def _log_schema_mismatch(tool: str, error: ValidationError | None) -> None:
+    rule = error.validator if error else "type"
+    if rule not in {
+        "type",
+        "required",
+        "enum",
+        "pattern",
+        "uniqueItems",
+        "oneOf",
+        "minLength",
+        "maxLength",
+        "additionalProperties",
+        "minItems",
+        "maxItems",
+    }:
+        rule = "other"
+    if tool in ("qa_inspect", "qa_review", "qa_design") and error is not None:
+        field = _qa_field(list(error.absolute_path))
+        if rule in ("maxLength", "minLength"):
+            _LOG.warning(
+                "ACP schema mismatch rule=%s tool=%s field=%s length=%d limit=%d",
+                rule,
+                tool,
+                field,
+                len(error.instance),
+                error.validator_value,
+            )
+        elif rule == "oneOf" and field == "steps":
+            shape = "other"
+            if isinstance(error.instance, list):
+                shape = "array"
+            elif isinstance(error.instance, dict):
+                shape = "object"
+            _LOG.warning(
+                "ACP schema mismatch rule=oneOf tool=%s field=steps shape=%s",
+                tool,
+                shape,
+            )
+        else:
+            _LOG.warning("ACP schema mismatch rule=%s tool=%s field=%s", rule, tool, field)
+    else:
+        _LOG.warning("ACP schema mismatch rule=%s", rule)
+
+
 class DevinACPProvider:
     supports_json_mode = False
     supports_tool_calling = False
@@ -376,6 +420,7 @@ class DevinACPProvider:
             for error in Draft202012Validator(schema).iter_errors(data):
                 rule = error.validator
                 if len(issues) >= 8 or rule not in ("maxLength", "uniqueItems", "maxItems"):
+                    _log_schema_mismatch(tool, error)
                     raise _error("schema mismatch")
                 issues.append((rule, _qa_field(list(error.absolute_path))))
             return raw, issues
@@ -397,49 +442,7 @@ class DevinACPProvider:
                 # Validation messages and paths can contain peer-controlled data.
                 error = next(Draft202012Validator(schema).iter_errors(data), None)
                 if not isinstance(data, dict) or error is not None:
-                    rule = error.validator if error else "type"
-                    if rule not in {
-                        "type",
-                        "required",
-                        "enum",
-                        "pattern",
-                        "uniqueItems",
-                        "oneOf",
-                        "minLength",
-                        "maxLength",
-                        "additionalProperties",
-                        "minItems",
-                        "maxItems",
-                    }:
-                        rule = "other"
-                    if tool in ("qa_inspect", "qa_review", "qa_design") and error is not None:
-                        field = _qa_field(list(error.absolute_path))
-                        if rule in ("maxLength", "minLength"):
-                            _LOG.warning(
-                                "ACP schema mismatch rule=%s tool=%s field=%s length=%d limit=%d",
-                                rule,
-                                tool,
-                                field,
-                                len(error.instance),
-                                error.validator_value,
-                            )
-                        elif rule == "oneOf" and field == "steps":
-                            shape = "other"
-                            if isinstance(error.instance, list):
-                                shape = "array"
-                            elif isinstance(error.instance, dict):
-                                shape = "object"
-                            _LOG.warning(
-                                "ACP schema mismatch rule=oneOf tool=%s field=steps shape=%s",
-                                tool,
-                                shape,
-                            )
-                        else:
-                            _LOG.warning(
-                                "ACP schema mismatch rule=%s tool=%s field=%s", rule, tool, field
-                            )
-                    else:
-                        _LOG.warning("ACP schema mismatch rule=%s", rule)
+                    _log_schema_mismatch(tool, error)
                     raise _error("schema mismatch")
             except (ValueError, RecursionError):
                 raise _error("invalid JSON") from None

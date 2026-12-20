@@ -309,6 +309,20 @@ async def test_design_diagnostics_are_bounded(field, rule, value, expected, monk
     assert "private" not in caplog.text.lower()
     run.assert_awaited_once()
 
+    caplog.clear()
+    run.reset_mock()
+    tools = [{"function": {"name": "qa_design", "parameters": {"type": "object", **schema}}}]
+    if "uniqueItems" in rule:
+        _, issues = await llm.complete_qa_candidate([], tools)
+        assert issues == [("uniqueItems", field)]
+        assert "schema mismatch" not in caplog.text
+    else:
+        with pytest.raises(LLMError, match="schema mismatch"):
+            await llm.complete_qa_candidate([], tools)
+        assert expected in caplog.text
+    assert "private" not in caplog.text.lower()
+    run.assert_awaited_once()
+
 
 @pytest.mark.asyncio
 async def test_nested_inspection_budget_is_guidance_only(monkeypatch, caplog):
@@ -392,3 +406,31 @@ async def test_qa_draft_diagnostics_are_opt_in_and_never_emit_answer(monkeypatch
     tools[0]["function"]["name"] = "other"
     with pytest.raises(LLMError):
         await llm.complete_qa_candidate([], tools)
+
+
+@pytest.mark.asyncio
+async def test_qa_candidate_logs_only_fatal_overflow(monkeypatch, caplog):
+    from unittest.mock import AsyncMock
+
+    llm = provider()
+    schema = {"type": "object", "additionalProperties": {"type": "string", "maxLength": 5}}
+    tools = [{"function": {"name": "qa_inspect", "parameters": schema}}]
+    draft = {f"private-{i}": "private" for i in range(8)}
+    run = AsyncMock(return_value=json.dumps(draft))
+    monkeypatch.setattr(llm, "_run", run)
+    _, issues = await llm.complete_qa_candidate([], tools)
+    assert issues == [("maxLength", "other")] * 8
+    assert "schema mismatch" not in caplog.text
+    run.return_value = json.dumps({**draft, "extra-private": "private"})
+    with pytest.raises(LLMError, match="schema mismatch"):
+        await llm.complete_qa_candidate([], tools)
+    assert caplog.messages == [
+        "ACP schema mismatch rule=maxLength tool=qa_inspect field=other length=7 limit=5"
+    ]
+    assert run.await_count == 2
+
+    caplog.clear()
+    tools[0]["function"]["name"] = "daylight_impact"
+    with pytest.raises(LLMError, match="schema mismatch"):
+        await llm.complete_qa_candidate([], tools)
+    assert caplog.messages == ["ACP schema mismatch rule=maxLength"]
