@@ -352,3 +352,43 @@ async def test_design_shape_hint_follows_schema(monkeypatch):
     raw = json.dumps({"cases": [{"steps": [], "rationale": "test"}]})
     assert await llm._complete([], schema, "qa_design") == raw
     assert "prefix array" not in prompts[-1]
+
+
+async def test_qa_draft_diagnostics_are_opt_in_and_never_emit_answer(monkeypatch, caplog):
+    llm = provider()
+    schema = {
+        "type": "object",
+        "required": ["reason", "reviewed"],
+        "properties": {
+            "reason": {"type": "string", "maxLength": 5},
+            "reviewed": {"type": "array", "uniqueItems": True, "maxItems": 1},
+        },
+    }
+    tools = [{"function": {"name": "daylight_impact", "parameters": schema}}]
+
+    async def run(prompt):
+        assert json.dumps(schema) in prompt
+        return raw
+
+    monkeypatch.setattr(llm, "_run", run)
+    raw = '{"reason":"secret-text","reviewed":["a","a"]}'
+    original, issues = await llm.complete_qa_candidate([], tools)
+    assert original == raw
+    assert set(issues) == {
+        ("maxLength", "reason"),
+        ("uniqueItems", "reviewed"),
+        ("maxItems", "reviewed"),
+    }
+    with pytest.raises(LLMError):
+        await llm.complete_with_tools([], tools)
+    assert "secret-text" not in caplog.text
+    raw = '{"reason":"okay","reviewed":["a"]}'
+    assert await llm.complete_qa_candidate([], tools) == (raw, [])
+    raw = '{"reason":"okay","reviewed":["a"],}'
+    assert await llm.complete_qa_candidate([], tools) == (raw, [("invalid-json", "other")])
+    for raw in ("{}", "[]", '{"reason":"x","reason":"y","reviewed":[]}', '{"reason":1}', "NaN"):
+        with pytest.raises(LLMError):
+            await llm.complete_qa_candidate([], tools)
+    tools[0]["function"]["name"] = "other"
+    with pytest.raises(LLMError):
+        await llm.complete_qa_candidate([], tools)
