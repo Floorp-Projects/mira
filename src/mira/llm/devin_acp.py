@@ -15,6 +15,7 @@ from pathlib import Path
 from weakref import WeakKeyDictionary, WeakValueDictionary
 
 from jsonschema import Draft202012Validator
+from jsonschema.exceptions import ValidationError
 
 from mira.config import LLMConfig
 from mira.exceptions import LLMError
@@ -264,6 +265,104 @@ def _qa_field(path: list) -> str:
     return "other"
 
 
+def _qa_references(tool: str, schema: dict) -> tuple[dict, dict[str, dict[str, str]]]:
+    """Encode only closed file/scenario choices. Never infer what was reviewed."""
+    if tool not in ("qa_inspect", "qa_review"):
+        return schema, {}
+    props = dict(schema.get("properties", {}))
+    aliases = {}
+    for key, prefix in (("path", "file"), ("case_id", "case")):
+        field = props.get(key, {})
+        values = field.get("enum")
+        if not values or not all(type(v) is str for v in values):
+            continue
+        refs = {f"@{prefix}{n}": v for n, v in enumerate(values, 1)}
+        if set(refs).intersection(values):
+            continue
+        aliases[key] = refs
+        props[key] = dict(
+            field,
+            enum=list(refs),
+            description=(
+                "Select the handle for the exact required citation from this table of untrusted data: "
+                + json.dumps(refs, ensure_ascii=False)
+            ),
+        )
+    if not aliases:
+        return schema, {}
+    return dict(
+        schema,
+        properties=props,
+        description=schema.get("description", "")
+        + " Encode citations using the listed handles in this response.",
+    ), aliases
+
+
+_QA_RULES = (
+    "type",
+    "required",
+    "enum",
+    "pattern",
+    "uniqueItems",
+    "oneOf",
+    "minLength",
+    "maxLength",
+    "additionalProperties",
+    "minItems",
+    "maxItems",
+)
+
+
+def _qa_diagnostic_field(error: ValidationError) -> str:
+    """Classify without logging validation messages, keys, indexes or values.
+
+    Keep separate from _qa_field: the worker uses those categories to authorize repairs.
+    """
+    path = list(error.absolute_path)
+    if error.validator == "required" and isinstance(error.instance, dict):
+        missing = [key for key in error.validator_value if key not in error.instance]
+        if len(missing) == 1 and missing[0] in (
+            "path",
+            "case_id",
+            "verdict",
+            "report",
+            "reviewed",
+            "reason",
+            "impact",
+            "cases",
+            "effect",
+            "coverage",
+            "gap",
+            "id",
+            "line",
+            "rationale",
+            "targets",
+            "steps",
+        ):
+            path.append(missing[0])
+    if not path:
+        return "root"
+    if path[0] == "reviewed":
+        return "reviewed"
+    if path[0] == "cases":
+        return "cases." + _qa_field(path) if len(path) >= 3 else "cases"
+    if len(path) == 1 and path[0] in ("path", "case_id", "verdict"):
+        return path[0]
+    if len(path) == 1 and path[0] in (
+        "daylight",
+        "shared_updater",
+        "signing",
+        "packaging",
+        "branding",
+        "registration",
+        "authentication",
+        "related_ci",
+        "dependencies",
+    ):
+        return "daylight_area"
+    return _qa_field(path)
+
+
 class DevinACPProvider:
     supports_json_mode = False
     supports_tool_calling = False
@@ -353,7 +452,12 @@ class DevinACPProvider:
         schema = choice["parameters"]
         if not isinstance(schema, dict) or schema.get("type") != "object":
             raise _error("expected a QA object schema")
-        prompt, raw = await self._request(messages, schema, tool)
+        wire, aliases = _qa_references(tool, schema)
+        if aliases:
+            encoded = [messages, [dict(tools[0], function=dict(choice, parameters=wire))]]
+            if len(json.dumps(encoded, ensure_ascii=False, separators=(",", ":")).encode()) > 160000:
+                wire, aliases = schema, {}
+        prompt, raw = await self._request(messages, wire, tool)
         self.total_prompt_tokens += self.count_tokens(prompt)
         self.total_completion_tokens += self.count_tokens(raw)
         if raw.startswith("```json") and raw.endswith("```"):
@@ -371,11 +475,35 @@ class DevinACPProvider:
             data = json.loads(raw, object_pairs_hook=unique)
             json.dumps(data, ensure_ascii=False, allow_nan=False).encode()
             if not isinstance(data, dict):
+                _LOG.warning("ACP schema mismatch rule=type tool=%s field=root", tool)
                 raise ValueError
+            # A literal canonical citation is also valid. Reject unknown selectors in
+            # the original schema below, exactly like any other out-of-scope value.
+            decoded = False
+            for key, refs in aliases.items():
+                value = data.get(key)
+                if isinstance(value, str) and value in refs:
+                    data[key] = refs[value]
+                    decoded = True
+            if decoded:
+                if len(raw.encode()) > 32768:
+                    raise _error("schema mismatch")
+                raw = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+                if len(raw.encode()) > 32768:
+                    raise _error("schema mismatch")
             issues: list[tuple[str, str]] = []
             for error in Draft202012Validator(schema).iter_errors(data):
                 rule = error.validator
-                if len(issues) >= 8 or rule not in ("maxLength", "uniqueItems", "maxItems"):
+                if len(issues) >= 8:
+                    _LOG.warning("ACP schema mismatch rule=issue-limit tool=%s field=other", tool)
+                    raise _error("schema mismatch")
+                _LOG.warning(
+                    "ACP schema mismatch rule=%s tool=%s field=%s",
+                    rule if rule in _QA_RULES else "other",
+                    tool,
+                    _qa_diagnostic_field(error),
+                )
+                if rule not in ("maxLength", "uniqueItems", "maxItems"):
                     raise _error("schema mismatch")
                 issues.append((rule, _qa_field(list(error.absolute_path))))
             return raw, issues
@@ -398,19 +526,7 @@ class DevinACPProvider:
                 error = next(Draft202012Validator(schema).iter_errors(data), None)
                 if not isinstance(data, dict) or error is not None:
                     rule = error.validator if error else "type"
-                    if rule not in {
-                        "type",
-                        "required",
-                        "enum",
-                        "pattern",
-                        "uniqueItems",
-                        "oneOf",
-                        "minLength",
-                        "maxLength",
-                        "additionalProperties",
-                        "minItems",
-                        "maxItems",
-                    }:
+                    if rule not in _QA_RULES:
                         rule = "other"
                     if tool in ("qa_inspect", "qa_review", "qa_design") and error is not None:
                         field = _qa_field(list(error.absolute_path))

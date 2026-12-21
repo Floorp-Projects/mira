@@ -379,6 +379,10 @@ async def test_qa_draft_diagnostics_are_opt_in_and_never_emit_answer(monkeypatch
         ("uniqueItems", "reviewed"),
         ("maxItems", "reviewed"),
     }
+    assert {record.message for record in caplog.records} == {
+        f"ACP schema mismatch rule={rule} tool=daylight_impact field={field}"
+        for rule, field in issues
+    }
     with pytest.raises(LLMError):
         await llm.complete_with_tools([], tools)
     assert "secret-text" not in caplog.text
@@ -389,6 +393,214 @@ async def test_qa_draft_diagnostics_are_opt_in_and_never_emit_answer(monkeypatch
     for raw in ("{}", "[]", '{"reason":"x","reason":"y","reviewed":[]}', '{"reason":1}', "NaN"):
         with pytest.raises(LLMError):
             await llm.complete_qa_candidate([], tools)
+    assert "ACP schema mismatch rule=type tool=daylight_impact field=root" in caplog.text
     tools[0]["function"]["name"] = "other"
     with pytest.raises(LLMError):
         await llm.complete_qa_candidate([], tools)
+
+
+@pytest.mark.parametrize(
+    ("tool", "schema", "data", "rule", "field"),
+    [
+        (
+            "qa_review",
+            {"properties": {"case_id": {"enum": ["private-id"]}}},
+            {"case_id": "secret"},
+            "enum",
+            "case_id",
+        ),
+        (
+            "qa_inspect",
+            {"properties": {"path": {"enum": ["private-path"]}}},
+            {"path": "secret"},
+            "enum",
+            "path",
+        ),
+        (
+            "audit",
+            {"properties": {"reviewed": {"items": {"enum": ["private-id"]}}}},
+            {"reviewed": ["secret"]},
+            "enum",
+            "reviewed",
+        ),
+        (
+            "audit",
+            {"properties": {"reviewed": {"minItems": 2}}},
+            {"reviewed": ["secret"]},
+            "minItems",
+            "reviewed",
+        ),
+        ("qa_review", {"required": ["verdict"]}, {"secret": 1}, "required", "verdict"),
+        ("qa_inspect", {"required": ["private-key"]}, {"secret": 1}, "required", "root"),
+        (
+            "qa_design",
+            {"additionalProperties": False},
+            {"secret": 1},
+            "additionalProperties",
+            "root",
+        ),
+        (
+            "qa_design",
+            {"properties": {"cases": {"items": {"required": ["id"]}}}},
+            {"cases": [{"secret": 1}]},
+            "required",
+            "cases.id",
+        ),
+        (
+            "qa_design",
+            {
+                "properties": {
+                    "cases": {"items": {"properties": {"steps": {"oneOf": [{"type": "array"}]}}}}
+                }
+            },
+            {"cases": [{"steps": "secret"}]},
+            "oneOf",
+            "cases.steps",
+        ),
+        (
+            "qa_inspect",
+            {"properties": {"report": {"properties": {"effect": {"minLength": 8}}}}},
+            {"report": {"effect": "secret"}},
+            "minLength",
+            "report.effect",
+        ),
+        (
+            "daylight_impact",
+            {"properties": {"private-key": {"type": "array"}}},
+            {"private-key": "secret"},
+            "type",
+            "other",
+        ),
+    ],
+)
+async def test_qa_fatal_diagnostics_are_fixed_labels(
+    monkeypatch, caplog, tool, schema, data, rule, field
+):
+    from unittest.mock import AsyncMock
+
+    llm = provider()
+    run = AsyncMock(return_value=json.dumps(data))
+    monkeypatch.setattr(llm, "_run", run)
+    tools = [{"function": {"name": tool, "parameters": {"type": "object", **schema}}}]
+    with pytest.raises(LLMError, match="schema mismatch"):
+        await llm.complete_qa_candidate([], tools)
+    run.assert_awaited_once()
+    assert [entry.message for entry in caplog.records] == [
+        f"ACP schema mismatch rule={rule} tool={tool} field={field}"
+    ]
+
+
+async def test_qa_candidate_log_does_not_expand_issue_budget(monkeypatch, caplog):
+    from unittest.mock import AsyncMock
+
+    llm = provider()
+    schema = {
+        "type": "object",
+        "properties": {"impact": {"additionalProperties": {"maxLength": 1}}},
+    }
+    tools = [{"function": {"name": "qa_design", "parameters": schema}}]
+    run = AsyncMock(
+        return_value=json.dumps({"impact": {f"secret{i}": "private" for i in range(16)}})
+    )
+    monkeypatch.setattr(llm, "_run", run)
+    with pytest.raises(LLMError, match="schema mismatch"):
+        await llm.complete_qa_candidate([], tools)
+    run.assert_awaited_once()
+    assert len(caplog.records) == 9
+    assert {record.message for record in caplog.records} == {
+        "ACP schema mismatch rule=maxLength tool=qa_design field=impact",
+        "ACP schema mismatch rule=issue-limit tool=qa_design field=other",
+    }
+
+
+async def test_scoped_citation_handles_never_decide_or_supply_coverage(monkeypatch):
+    llm = provider()
+    props = {
+        "path": {"type": "string", "enum": ["one.ts", "two.ts"]},
+        "case_id": {"type": "string", "enum": ["private", "restart"]},
+        "reviewed": {"type": "array", "items": {"enum": ["2.1"]}, "minItems": 1},
+        "verdict": {"enum": ["Passed", "Revise", "Inconclusive"]},
+        "report": {"type": "string", "minLength": 8},
+    }
+    schema = {
+        "type": "object",
+        "required": list(props),
+        "properties": props,
+        "additionalProperties": False,
+    }
+    saved = json.dumps(schema)
+    tools = [{"function": {"name": "qa_review", "parameters": schema}}]
+    calls = []
+
+    async def run(prompt):
+        calls.append(prompt)
+        assert "@file2" in prompt and "@case1" in prompt
+        return json.dumps(answer)
+
+    monkeypatch.setattr(llm, "_run", run)
+    for verdict in props["verdict"]["enum"]:
+        answer = {
+            "path": "@file2",
+            "case_id": "@case1",
+            "reviewed": ["2.1"],
+            "verdict": verdict,
+            "report": "Keep @file2 and @case1 as literal prose",
+        }
+        raw, issues = await llm.complete_qa_candidate([], tools)
+        assert not issues and json.loads(raw) == dict(answer, path="two.ts", case_id="private")
+    assert len(calls) == 3 and json.dumps(schema) == saved
+    for invalid in (
+        {"path": "@file3"},
+        {"path": "external.ts"},
+        {"case_id": "@file1"},
+        {"case_id": "invented"},
+        {"reviewed": []},
+        {"reviewed": ["1.1"]},
+        {"verdict": "pass"},
+        {"report": "short"},
+        {"extra": 1},
+    ):
+        answer = dict(
+            {
+                "path": "@file2",
+                "case_id": "@case1",
+                "reviewed": ["2.1"],
+                "verdict": "Passed",
+                "report": "This remains unchanged",
+            },
+            **invalid,
+        )
+        with pytest.raises(LLMError):
+            await llm.complete_qa_candidate([], tools)
+    assert len(calls) == 12
+
+
+async def test_citation_literal_collision_is_never_translated(monkeypatch):
+    llm = provider()
+    field = {"type": "string", "enum": ["one.ts", "@file1"]}
+    schema = {"type": "object", "required": ["path"], "properties": {"path": field}}
+    tools = [{"function": {"name": "qa_inspect", "parameters": schema}}]
+
+    async def run(prompt):
+        assert json.dumps(schema) in prompt
+        return '{"path":"@file1"}'
+
+    monkeypatch.setattr(llm, "_run", run)
+    assert await llm.complete_qa_candidate([], tools) == ('{"path":"@file1"}', [])
+
+
+async def test_qa_handles_respect_worker_budgets(monkeypatch):
+    llm = provider()
+    schema = {"type": "object", "properties": {"path": {"enum": ["one.ts"]}}}
+    tools = [{"function": {"name": "qa_inspect", "parameters": schema}}]
+
+    async def run(prompt):
+        if "@file1" in prompt:
+            return " " * 32768 + '{"path":"@file1"}'
+        return '{"path":"one.ts"}'
+
+    monkeypatch.setattr(llm, "_run", run)
+    with pytest.raises(LLMError):
+        await llm.complete_qa_candidate([], tools)
+    messages = [{"role": "user", "content": "x" * 159800}]
+    assert await llm.complete_qa_candidate(messages, tools) == ('{"path":"one.ts"}', [])
