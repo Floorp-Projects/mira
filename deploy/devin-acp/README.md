@@ -75,3 +75,14 @@ normal `mira serve --config /etc/mira/mira.yaml`, configure GitHub App secrets
 only for Mira, and allow Mira's GitHub traffic. Keep the worker restrictions.
 Subscribe to pull request events. Existing dispatch accepts other bots' PRs
 and suppresses Mira's own events. Repository filters and draft rules still apply.
+
+If the GitHub App is public, set `github.allowed_installation_owners` in the
+trusted deployment config (or a non-empty
+`MIRA_GITHUB_ALLOWED_INSTALLATION_OWNERS` environment value) to the approved
+account or organization logins. Mira resolves the owner from the expanded
+installation account or the event's repository owner before registration,
+indexing, review dispatch or analytics writes, and drops all other signed
+deliveries. Repository `.mira.yaml` files cannot widen this list. Leaving
+the list empty preserves upstream behavior and is appropriate only for
+private/internal apps or another upstream proxy boundary. The example `mira.yaml`
+allows `Floorp-Projects` and `Sapphillon`.

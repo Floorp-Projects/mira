@@ -4,6 +4,12 @@ llm:
   devin_socket: /run/mira-acp.sock
   devin_timeout_seconds: 270
   devin_concurrency: 2
+github:
+  # When the Floorp review app is public, only these installation owners may
+  # consume this deployment. Repository .mira.yaml files cannot change it.
+  allowed_installation_owners:
+    - Floorp-Projects
+    - Sapphillon
 review:
   agentic_tools: false
   security_agentic: false
