@@ -442,6 +442,56 @@ async def _handle_thread_freeform_reply(
         logger.exception("Error handling free-form thread reply")
 
 
+def _installation_owner_login(payload: dict[str, Any]) -> str:
+    """Extract the installation owner's login from a signed GitHub payload.
+
+    Ordinary events carry an installation-lite object (`id` and `node_id`), so
+    the repository owner is the reliable owner signal there. Installation
+    lifecycle events carry the expanded installation object instead.
+    """
+    installation = payload.get("installation")
+    if isinstance(installation, dict):
+        account = installation.get("account")
+        if isinstance(account, dict) and isinstance(account.get("login"), str):
+            return account["login"].lower()
+
+    repository = payload.get("repository")
+    if isinstance(repository, dict):
+        owner = repository.get("owner")
+        if isinstance(owner, dict) and isinstance(owner.get("login"), str):
+            return owner["login"].lower()
+        full_name = repository.get("full_name")
+        if isinstance(full_name, str):
+            repo_owner, separator, _name = full_name.partition("/")
+            if separator and repo_owner:
+                return repo_owner.lower()
+
+    for key in ("repositories", "repositories_added", "repositories_removed"):
+        repos = payload.get(key)
+        if not isinstance(repos, list):
+            continue
+        for repo in repos:
+            if not isinstance(repo, dict) or not isinstance(repo.get("full_name"), str):
+                continue
+            owner, separator, _name = repo["full_name"].partition("/")
+            if separator and owner:
+                return owner.lower()
+    return ""
+
+
+def _installation_owner_allowed(payload: dict[str, Any], allowed_owners: list[str]) -> bool:
+    """Whether a verified delivery belongs to an operator-approved installation.
+
+    The allowlist is deliberately empty by default for backwards compatibility.
+    Once configured, a missing or malformed owner fails closed: signed webhooks
+    prove the delivery came from GitHub, not that this deployment agreed to
+    serve the installation that generated it.
+    """
+    if not allowed_owners:
+        return True
+    return _installation_owner_login(payload) in allowed_owners
+
+
 def verify_signature(payload_bytes: bytes, signature_header: str, secret: str) -> bool:
     """Verify the X-Hub-Signature-256 HMAC signature (timing-safe).
 
@@ -474,6 +524,16 @@ async def dispatch_github_event(
     on_skip = skip_recorder(background_tasks, "github", event, payload, delivery_id)
     action = payload.get("action", "")
     cfg = load_config()
+
+    if not _installation_owner_allowed(payload, cfg.github.allowed_installation_owners):
+        login = _installation_owner_login(payload)
+        logger.warning(
+            "Ignoring GitHub %s delivery for unauthorized installation owner %r",
+            event,
+            login or "<missing>",
+        )
+        on_skip(SkipReason.INSTALLATION_OWNER)
+        return "ignored"
 
     # Track PR review lifecycle for every pull_request event (open/close/
     # ready/review_requested/...), independent of the review-trigger logic

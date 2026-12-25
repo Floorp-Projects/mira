@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import os
+import re
 from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
@@ -15,6 +16,8 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from mira.exceptions import ConfigError
 
 logger = logging.getLogger(__name__)
+
+_GITHUB_LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,37}[A-Za-z0-9])?$")
 
 IndexingTemperature = (
     Annotated[float, Field(strict=True, ge=0, allow_inf_nan=False)] | Literal["omit"]
@@ -432,6 +435,27 @@ class ProviderConfig(BaseModel):
     type: str = "github"
 
 
+class GitHubConfig(BaseModel):
+    # Deployment-only installation allowlist for a public GitHub App. GitHub's
+    # own visibility settings cannot express an arbitrary set of unrelated
+    # organizations, so verified webhooks are dropped before dispatch unless
+    # the installation owner's login appears here. Empty preserves upstream Mira's
+    # unrestricted behavior for private/internal apps and existing deployments.
+    allowed_installation_owners: list[str] = Field(default_factory=list)
+
+    @field_validator("allowed_installation_owners")
+    @classmethod
+    def _validate_installation_owners(cls, value: list[str]) -> list[str]:
+        normalized: list[str] = []
+        for owner in value:
+            if not _GITHUB_LOGIN_RE.fullmatch(owner):
+                raise ValueError(f"Invalid GitHub installation owner login: {owner!r}")
+            login = owner.lower()
+            if login not in normalized:
+                normalized.append(login)
+        return normalized
+
+
 class DatabaseConfig(BaseModel):
     url: str = ""  # empty = SQLite fallback. "postgresql://user:pass@host:5432/mira"
     admin_password: str = (
@@ -446,6 +470,7 @@ class MiraConfig(BaseModel):
     review: ReviewConfig = Field(default_factory=ReviewConfig)
     index: IndexConfig = Field(default_factory=IndexConfig)
     provider: ProviderConfig = Field(default_factory=ProviderConfig)
+    github: GitHubConfig = Field(default_factory=GitHubConfig)
     database: DatabaseConfig = Field(default_factory=DatabaseConfig)
 
 
@@ -507,6 +532,9 @@ def _strip_deployment_only_settings(
     # Command authorization is deployment-controlled: a repository must not
     # be able to widen its own command allowlist.
     cleaned.pop("commands", None)
+    # Installation authorization is likewise deployment-controlled. A public
+    # GitHub App must not let a repository admit its own owner or organization.
+    cleaned.pop("github", None)
     # Free-form text injected into system prompts must come from a trusted source.
     review = cleaned.get("review")
     if isinstance(review, dict):
@@ -611,6 +639,16 @@ def load_config(
         data["llm"] = {"model": env_model}
     elif env_model and "model" not in data.get("llm", {}):
         data.setdefault("llm", {})["model"] = env_model
+
+    # Operator-controlled installation allowlist. A non-empty environment
+    # value wins over the deployment file so hosts can change it without
+    # editing mounted configuration; blank values never weaken a file setting.
+    env_installation_owners = os.environ.get("MIRA_GITHUB_ALLOWED_INSTALLATION_OWNERS", "")
+    installation_owners = [
+        owner.strip() for owner in env_installation_owners.split(",") if owner.strip()
+    ]
+    if installation_owners:
+        data.setdefault("github", {})["allowed_installation_owners"] = installation_owners
 
     try:
         return MiraConfig.model_validate(data)

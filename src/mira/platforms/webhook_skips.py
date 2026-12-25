@@ -16,6 +16,10 @@ logger = logging.getLogger(__name__)
 
 
 class SkipReason(Enum):
+    INSTALLATION_OWNER = (
+        "github.allowed_installation_owners",
+        "The installation owner is outside the deployment allowlist.",
+    )
     BLOCKED = "filter.blocked_authors", "The account matched the blocklist."
     NOT_ALLOWED = (
         "filter.allowed_authors",

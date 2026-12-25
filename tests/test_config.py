@@ -299,6 +299,73 @@ class TestGlobalDefaults:
         assert config.commands.allowed_users == ["alice"]
         assert config.commands.allow_repo_write_access is False
 
+    def test_github_installation_allowlist_defaults_unrestricted(self):
+        assert load_config().github.allowed_installation_owners == []
+
+    def test_github_installation_allowlist_normalizes_logins(self, tmp_path: Path):
+        global_file = tmp_path / "mira.yaml"
+        global_file.write_text(
+            "github:\n"
+            "  allowed_installation_owners:\n"
+            "    - Floorp-Projects\n"
+            "    - sapphillon\n"
+            "    - floorp-projects\n"
+            "    - mona_floorp\n"
+        )
+        set_global_defaults(global_file)
+
+        assert load_config().github.allowed_installation_owners == [
+            "floorp-projects",
+            "sapphillon",
+            "mona_floorp",
+        ]
+
+    @pytest.mark.parametrize("owner", ["", "-bad", "bad-", "bad login", "org/repo", "x" * 40])
+    def test_github_installation_allowlist_rejects_invalid_logins(self, owner: str):
+        from mira.config import GitHubConfig
+
+        with pytest.raises(ValueError, match="Invalid GitHub installation owner"):
+            GitHubConfig(allowed_installation_owners=[owner])
+
+    def test_repo_config_cannot_override_installation_allowlist(self, tmp_path: Path):
+        global_file = tmp_path / "mira.yaml"
+        global_file.write_text(
+            "github:\n  allowed_installation_owners:\n    - Floorp-Projects\n    - Sapphillon\n"
+        )
+        set_global_defaults(global_file)
+        repo_file = tmp_path / "repo" / ".mira.yaml"
+        repo_file.parent.mkdir()
+        repo_file.write_text("github:\n  allowed_installation_owners:\n    - attacker\n")
+
+        assert load_config(repo_file).github.allowed_installation_owners == [
+            "floorp-projects",
+            "sapphillon",
+        ]
+
+    def test_installation_allowlist_env_overrides_deployment_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        global_file = tmp_path / "mira.yaml"
+        global_file.write_text("github:\n  allowed_installation_owners:\n    - Floorp-Projects\n")
+        set_global_defaults(global_file)
+        monkeypatch.setenv("MIRA_GITHUB_ALLOWED_INSTALLATION_OWNERS", "Floorp-Projects, Sapphillon")
+
+        assert load_config().github.allowed_installation_owners == [
+            "floorp-projects",
+            "sapphillon",
+        ]
+
+    @pytest.mark.parametrize("value", ["  ", " , ,"])
+    def test_blank_installation_allowlist_env_does_not_weaken_file(
+        self, value: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        global_file = tmp_path / "mira.yaml"
+        global_file.write_text("github:\n  allowed_installation_owners:\n    - Floorp-Projects\n")
+        set_global_defaults(global_file)
+        monkeypatch.setenv("MIRA_GITHUB_ALLOWED_INSTALLATION_OWNERS", value)
+
+        assert load_config().github.allowed_installation_owners == ["floorp-projects"]
+
     def test_per_repo_overrides_global(self, tmp_path: Path):
         # Global sets a baseline.
         global_file = tmp_path / "mira.yaml"

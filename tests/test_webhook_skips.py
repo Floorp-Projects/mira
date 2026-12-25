@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from fastapi.testclient import TestClient
 
-from mira.config import FilterConfig, MiraConfig, ReviewConfig
+from mira.config import FilterConfig, GitHubConfig, MiraConfig, ReviewConfig
 from mira.dashboard import api
 from mira.dashboard.db import AppDatabase
 from mira.platforms.server import create_app
@@ -81,6 +81,113 @@ def test_allowlist_skip_is_private_and_idempotent(client, db):
     stored = str(db._rows("SELECT * FROM webhook_skips")).lower()
     for value in ("contributor", "confidential", "private title", "secret", "delivery-id"):
         assert value not in stored
+
+
+def _installation_review_payload(owner: str | None) -> dict:
+    repository_owner = {"login": owner} if owner is not None else {}
+    full_name = f"{owner}/app" if owner is not None else "app"
+    return {
+        "installation": {"id": 1, "node_id": "MDIzOkludGVncmF0aW9uSW5zdGFsbGF0aW9uMQ=="},
+        "repository": {"full_name": full_name, "owner": repository_owner, "name": "app"},
+        "action": "opened",
+        "pull_request": {"number": 7},
+        "sender": {"login": "contributor"},
+    }
+
+
+def test_installation_owner_allowlist_blocks_before_review(client, db):
+    cfg = MiraConfig(
+        github=GitHubConfig(allowed_installation_owners=["Floorp-Projects", "Sapphillon"])
+    )
+    with (
+        patch("mira.platforms.github.webhook.load_config", return_value=cfg),
+        patch("mira.platforms.github.webhook.handle_pull_request", new=AsyncMock()) as handler,
+    ):
+        response = _post(client, "github", "pull_request", _installation_review_payload("stranger"))
+
+    assert response.json() == {"status": "ignored"}
+    handler.assert_not_called()
+    (skip,) = db.list_webhook_skips()
+    assert skip.filter_name == "github.allowed_installation_owners"
+
+
+def test_installation_owner_allowlist_is_case_insensitive(client):
+    cfg = MiraConfig(
+        github=GitHubConfig(allowed_installation_owners=["Floorp-Projects", "Sapphillon"])
+    )
+    with (
+        patch("mira.platforms.github.webhook.load_config", return_value=cfg),
+        patch("mira.platforms.github.webhook.handle_pull_request", new=AsyncMock()) as handler,
+    ):
+        response = _post(
+            client, "github", "pull_request", _installation_review_payload("SAPPHILLON")
+        )
+
+    assert response.json() == {"status": "processing"}
+    handler.assert_awaited_once()
+
+
+def test_installation_owner_allowlist_fails_closed_without_account(client):
+    cfg = MiraConfig(
+        github=GitHubConfig(allowed_installation_owners=["Floorp-Projects", "Sapphillon"])
+    )
+    with (
+        patch("mira.platforms.github.webhook.load_config", return_value=cfg),
+        patch("mira.platforms.github.webhook.handle_pull_request", new=AsyncMock()) as handler,
+    ):
+        response = _post(client, "github", "pull_request", _installation_review_payload(None))
+
+    assert response.json() == {"status": "ignored"}
+    handler.assert_not_called()
+
+
+def test_installation_owner_uses_repository_full_name_without_owner_login():
+    from mira.platforms.github.webhook import _installation_owner_login
+
+    payload = {
+        "installation": {"id": 1, "node_id": "lite"},
+        "repository": {"full_name": "Sapphillon/app", "owner": {"name": "Sapphillon"}},
+    }
+
+    assert _installation_owner_login(payload) == "sapphillon"
+
+
+def test_installation_owner_allowlist_allows_installation_registration(client):
+    cfg = MiraConfig(
+        github=GitHubConfig(allowed_installation_owners=["Floorp-Projects", "Sapphillon"])
+    )
+    payload = {
+        "action": "created",
+        "installation": {"id": 1, "account": {"login": "Sapphillon"}},
+        "repositories": [{"full_name": "Sapphillon/app"}],
+    }
+    with (
+        patch("mira.platforms.github.webhook.load_config", return_value=cfg),
+        patch("mira.platforms.github.webhook.handle_installation", new=AsyncMock()) as handler,
+    ):
+        response = _post(client, "github", "installation", payload)
+
+    assert response.json() == {"status": "processing"}
+    handler.assert_awaited_once()
+
+
+def test_installation_owner_allowlist_blocks_installation_registration(client):
+    cfg = MiraConfig(
+        github=GitHubConfig(allowed_installation_owners=["Floorp-Projects", "Sapphillon"])
+    )
+    payload = {
+        "action": "created",
+        "installation": {"id": 1, "account": {"login": "stranger"}},
+        "repositories": [{"full_name": "stranger/app"}],
+    }
+    with (
+        patch("mira.platforms.github.webhook.load_config", return_value=cfg),
+        patch("mira.platforms.github.webhook.handle_installation", new=AsyncMock()) as handler,
+    ):
+        response = _post(client, "github", "installation", payload)
+
+    assert response.json() == {"status": "ignored"}
+    handler.assert_not_called()
 
 
 @pytest.mark.parametrize(
